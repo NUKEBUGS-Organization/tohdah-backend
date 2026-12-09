@@ -1,3 +1,4 @@
+import '../env-loader';
 import {
   WebSocketGateway,
   WebSocketServer,
@@ -12,6 +13,9 @@ import { Server, Socket } from 'socket.io';
 import { Logger, Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model, Types } from 'mongoose';
+import { Booking, type BookingDocument } from '../bookings/schemas/booking.schema';
 import {
   type AuthenticatedSocket,
   createSocketAuthMiddleware,
@@ -19,7 +23,11 @@ import {
 
 @WebSocketGateway({
   cors: {
-    origin: (_origin, callback) => callback(null, true),
+    // Same allow-list as the REST API (CORS_ORIGIN, comma-separated).
+    origin: (process.env.CORS_ORIGIN ?? 'http://localhost:5173')
+      .split(',')
+      .map((o) => o.trim())
+      .filter(Boolean),
     credentials: true,
   },
   namespace: '/',
@@ -40,7 +48,18 @@ export class TohdahGateway
   constructor(
     private jwtService: JwtService,
     private config: ConfigService,
+    @InjectModel(Booking.name) private readonly bookingModel: Model<BookingDocument>,
   ) {}
+
+  /** True if the user is the requester or traveler on the booking. */
+  private async isBookingParty(userId: string, bookingId: unknown): Promise<boolean> {
+    if (typeof bookingId !== 'string' || !Types.ObjectId.isValid(bookingId)) return false;
+    const uid = new Types.ObjectId(userId);
+    const found = await this.bookingModel
+      .exists({ _id: bookingId, $or: [{ requesterId: uid }, { travelerId: uid }] })
+      .exec();
+    return found !== null;
+  }
 
   afterInit(server: Server) {
     server.use(
@@ -88,12 +107,15 @@ export class TohdahGateway
   }
 
   @SubscribeMessage('chat:join')
-  handleJoinChat(
+  async handleJoinChat(
     @ConnectedSocket() socket: Socket,
     @MessageBody() data: { bookingId: string },
   ) {
     const authSocket = socket as AuthenticatedSocket;
-    socket.join(`chat:${data.bookingId}`);
+    if (!(await this.isBookingParty(authSocket.userId, data?.bookingId))) {
+      return { event: 'chat:error', bookingId: data?.bookingId, message: 'Forbidden' };
+    }
+    await socket.join(`chat:${data.bookingId}`);
     this.logger.log(`${authSocket.userId} joined chat room: ${data.bookingId}`);
     return { event: 'chat:joined', bookingId: data.bookingId };
   }
@@ -113,6 +135,7 @@ export class TohdahGateway
     @MessageBody() data: { bookingId: string },
   ) {
     const authSocket = socket as AuthenticatedSocket;
+    if (!socket.rooms.has(`chat:${data?.bookingId}`)) return;
     socket.to(`chat:${data.bookingId}`).emit('chat:typing', {
       userId: authSocket.userId,
       bookingId: data.bookingId,
@@ -125,6 +148,7 @@ export class TohdahGateway
     @MessageBody() data: { bookingId: string },
   ) {
     const authSocket = socket as AuthenticatedSocket;
+    if (!socket.rooms.has(`chat:${data?.bookingId}`)) return;
     socket.to(`chat:${data.bookingId}`).emit('chat:stop_typing', {
       userId: authSocket.userId,
       bookingId: data.bookingId,

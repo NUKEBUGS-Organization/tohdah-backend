@@ -1,13 +1,19 @@
 /**
- * Seeds a default admin user if none exists with email admin@tohdah.com.
+ * Seeds the platform admin account (idempotent).
  *
- * Usage (from repo root, `tohdah-backend/`):
- *   npx ts-node src/scripts/seed-admin.ts
- *   npx ts-node -r tsconfig-paths/register src/scripts/seed-admin.ts
+ * Usage (from `tohdah-backend/`):  npm run seed:admin
  *
- * IMPORTANT: Change the password and email immediately in production.
+ * Reads from `.env`:
+ *   ADMIN_EMAIL     (default admin@tohdah.com)
+ *   ADMIN_PASSWORD  (required, min 12 chars; never committed)
+ *   ADMIN_NAME      (default "Tohdah Admin")
+ *   ADMIN_ROLE      admin | superadmin (default superadmin; superadmin can change user roles)
+ *
+ * If the email already exists it is promoted to ADMIN_ROLE; the password is
+ * only reset when ADMIN_RESET_PASSWORD=true.
  */
 
+import '../env-loader';
 import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import mongoose from 'mongoose';
@@ -42,33 +48,35 @@ async function main() {
 
   const UserModel = mongoose.model(User.name, UserSchema);
 
-  const existing = await UserModel.findOne({
-    email: 'admin@tohdah.com',
-  }).exec();
-
-  if (existing) {
-    logger.log('Admin user already exists (admin@tohdah.com). Skipping.');
-    await mongoose.disconnect();
-    return;
+  const email = (process.env.ADMIN_EMAIL ?? 'admin@tohdah.com').trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD ?? '';
+  const fullName = process.env.ADMIN_NAME?.trim() || 'Tohdah Admin';
+  const role = process.env.ADMIN_ROLE === 'admin' ? 'admin' : 'superadmin';
+  if (password.length < 12) {
+    throw new Error('Set ADMIN_PASSWORD (min 12 characters) in .env before seeding.');
   }
 
-  const passwordHash = await bcrypt.hash('AdminTohdah2025!', SALT_ROUNDS);
-  const referralCode = await uniqueReferralCode(UserModel);
-
-  await UserModel.create({
-    fullName: 'Tohdah Admin',
-    email: 'admin@tohdah.com',
-    phoneNumber: '+10000000000',
-    passwordHash,
-    authProvider: 'local',
-    role: 'admin',
-    isEmailVerified: true,
-    referralCode,
-  });
-
-  logger.log(
-    'Created admin user admin@tohdah.com — change credentials before production.',
-  );
+  const existing = await UserModel.findOne({ email }).exec();
+  if (existing) {
+    const update: Record<string, unknown> = { role, accountStatus: 'active' };
+    if (process.env.ADMIN_RESET_PASSWORD === 'true') {
+      update.passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
+    }
+    await UserModel.updateOne({ _id: existing._id }, { $set: update }).exec();
+    logger.log(`Admin ${email} already existed: ensured role=${role}.`);
+  } else {
+    await UserModel.create({
+      fullName,
+      email,
+      phoneNumber: '+10000000000',
+      passwordHash: await bcrypt.hash(password, SALT_ROUNDS),
+      authProvider: 'local',
+      role,
+      isEmailVerified: true,
+      referralCode: await uniqueReferralCode(UserModel),
+    });
+    logger.log(`Created ${role} ${email}.`);
+  }
   await mongoose.disconnect();
 }
 

@@ -64,8 +64,16 @@ export class Booking {
   @Prop({ required: false, trim: true })
   podPhotoUrl?: string;
 
-  @Prop({ required: false, trim: true })
+  /**
+   * Secret handover code known only to the requester. `select: false` keeps it out of
+   * every query by default so it never reaches the traveler (API or socket events).
+   */
+  @Prop({ required: false, trim: true, select: false })
   podConfirmationCode?: string;
+
+  /** Wrong POD code submissions; POD is locked after MAX_POD_ATTEMPTS. */
+  @Prop({ type: Number, default: 0 })
+  podFailedAttempts: number;
 
   @Prop({ type: Date, required: false })
   podSubmittedAt?: Date;

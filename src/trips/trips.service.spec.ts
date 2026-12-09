@@ -8,6 +8,18 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Model, Types } from 'mongoose';
 import { Trip, TripDocument } from './schemas/trip.schema';
 import { TripsService } from './trips.service';
+import { Booking } from '../bookings/schemas/booking.schema';
+import { Request as RequestEntity } from '../requests/schemas/request.schema';
+
+/** Booking model stub for cascade checks: nothing funded, nothing open. */
+function bookingModelStub() {
+  return {
+    exists: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(null) }),
+    find: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }),
+    updateMany: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({}) }),
+  };
+}
+
 
 describe('TripsService', () => {
   let service: TripsService;
@@ -41,6 +53,11 @@ describe('TripsService', () => {
         {
           provide: getModelToken(Trip.name),
           useValue: model,
+        },
+        { provide: getModelToken(Booking.name), useValue: bookingModelStub() },
+        {
+          provide: getModelToken(RequestEntity.name),
+          useValue: { updateMany: jest.fn().mockReturnValue({ exec: jest.fn() }) },
         },
       ],
     }).compile();

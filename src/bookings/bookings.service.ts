@@ -36,6 +36,9 @@ function randomBookingSuffix(): string {
   return s;
 }
 
+/** Wrong-code submissions allowed before proof of delivery is locked (anti brute-force). */
+export const MAX_POD_ATTEMPTS = 5;
+
 function generatePodConfirmationCode(): string {
   return randomInt(0, 1_000_000).toString().padStart(6, '0');
 }
@@ -68,7 +71,10 @@ export class BookingsService {
     if (!booking.requesterId || !booking.travelerId) return;
     const requesterId = toId(booking.requesterId);
     const travelerId = toId(booking.travelerId);
-    this.gateway.emitBookingUpdate(requesterId, travelerId, booking);
+    // Socket payload goes to both parties: never include the requester's POD secret.
+    const payload = booking.toObject() as unknown as Record<string, unknown>;
+    delete payload.podConfirmationCode;
+    this.gateway.emitBookingUpdate(requesterId, travelerId, payload);
   }
 
   private notify(p: Promise<unknown>): void {
@@ -139,6 +145,9 @@ export class BookingsService {
     }
     if (trip.status !== 'active') {
       throw new BadRequestException('Trip must be active');
+    }
+    if (isSameId(trip.travelerId, requesterUserId)) {
+      throw new BadRequestException('You cannot book your own trip');
     }
 
     if (dto.offeredFee <= 0) {
@@ -216,17 +225,17 @@ export class BookingsService {
     if (!isSameId(booking.travelerId, travelerUserId)) {
       throw new ForbiddenException('Only the traveler can accept this booking');
     }
-    if (
-      booking.status !== 'pending_acceptance' &&
-      booking.status !== 'countered'
-    ) {
-      throw new BadRequestException('Booking cannot be accepted in its current state');
+    // A counter-offer must be accepted by the requester (accept-counter), never by the
+    // traveler who proposed it — otherwise the traveler could set their own price.
+    if (booking.status !== 'pending_acceptance') {
+      throw new BadRequestException(
+        booking.status === 'countered'
+          ? 'Waiting for the requester to respond to your counter-offer'
+          : 'Booking cannot be accepted in its current state',
+      );
     }
 
-    const agreed =
-      booking.status === 'countered'
-        ? (booking.counterFee ?? 0)
-        : booking.offeredFee;
+    const agreed = booking.offeredFee;
     if (agreed <= 0) {
       throw new BadRequestException('Invalid agreed fee');
     }
@@ -468,7 +477,10 @@ export class BookingsService {
     bookingId: string,
     dto: ProofOfDeliveryDto,
   ): Promise<BookingDocument> {
-    const booking = await this.bookingModel.findById(bookingId).exec();
+    const booking = await this.bookingModel
+      .findById(bookingId)
+      .select('+podConfirmationCode')
+      .exec();
     if (!booking) {
       throw new NotFoundException('Booking not found');
     }
@@ -478,8 +490,19 @@ export class BookingsService {
     if (booking.status !== 'in_transit') {
       throw new BadRequestException('Booking must be in transit');
     }
+    if ((booking.podFailedAttempts ?? 0) >= MAX_POD_ATTEMPTS) {
+      throw new ForbiddenException(
+        'Too many wrong confirmation codes. Contact support or raise a dispute.',
+      );
+    }
     if (dto.podConfirmationCode !== booking.podConfirmationCode) {
-      throw new BadRequestException('Invalid confirmation code');
+      await this.bookingModel
+        .updateOne({ _id: booking._id }, { $inc: { podFailedAttempts: 1 } })
+        .exec();
+      const left = MAX_POD_ATTEMPTS - (booking.podFailedAttempts ?? 0) - 1;
+      throw new BadRequestException(
+        `Invalid confirmation code (${Math.max(0, left)} attempt(s) left)`,
+      );
     }
 
     booking.podPhotoUrl = dto.podPhotoUrl;
@@ -688,6 +711,7 @@ export class BookingsService {
     const [data, total] = await Promise.all([
       this.bookingModel
         .find(filter)
+        .select('+podConfirmationCode')
         .populate([...POPULATE_MY_BOOKINGS])
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -696,6 +720,12 @@ export class BookingsService {
         .exec(),
       this.bookingModel.countDocuments(filter).exec(),
     ]);
+
+    for (const b of data as unknown as Array<Record<string, unknown>>) {
+      if (!isSameId(b.requesterId, userId)) {
+        delete b.podConfirmationCode;
+      }
+    }
 
     return {
       data: data as unknown as BookingDocument[],
@@ -714,6 +744,7 @@ export class BookingsService {
     }
     const booking = await this.bookingModel
       .findById(bookingId)
+      .select('+podConfirmationCode')
       .populate([...POPULATE_MY_BOOKINGS])
       .exec();
     if (!booking) {
@@ -721,6 +752,10 @@ export class BookingsService {
     }
     if (!isBookingParty(userId, booking.requesterId, booking.travelerId)) {
       throw new ForbiddenException('You are not a party to this booking');
+    }
+    // Only the requester may see the handover code.
+    if (!isSameId(booking.requesterId, userId)) {
+      booking.podConfirmationCode = undefined;
     }
     return booking;
   }

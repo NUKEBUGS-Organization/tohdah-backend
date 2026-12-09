@@ -31,3 +31,8 @@ export function isBookingParty(
 ): boolean {
   return isSameId(requesterId, userId) || isSameId(travelerId, userId);
 }
+
+/** Escape user input for safe use inside a RegExp (prevents ReDoS / regex injection). */
+export function escapeRegex(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}

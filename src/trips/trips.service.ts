@@ -11,6 +11,9 @@ import { CreateTripDto } from './dto/create-trip.dto';
 import { UpdateTripDto } from './dto/update-trip.dto';
 import { BrowseTripsQueryDto } from './dto/browse-trips-query.dto';
 import { isSameId } from '../common/utils/mongo-id.utils';
+import { Booking, type BookingDocument } from '../bookings/schemas/booking.schema';
+import { cancelLinkedUnpaidBookings } from '../bookings/booking-cascade';
+import { Request as RequestEntity, type RequestDocument } from '../requests/schemas/request.schema';
 
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -20,6 +23,8 @@ function escapeRegex(s: string): string {
 export class TripsService {
   constructor(
     @InjectModel(Trip.name) private readonly tripModel: Model<TripDocument>,
+    @InjectModel(Booking.name) private readonly bookingModel: Model<BookingDocument>,
+    @InjectModel(RequestEntity.name) private readonly requestModel: Model<RequestDocument>,
   ) {}
 
   assertDateOrder(departure: Date, arrival: Date): void {
@@ -171,7 +176,24 @@ export class TripsService {
     if (trip.status === 'completed') {
       throw new BadRequestException('Cannot cancel a completed trip');
     }
+    // Refuses if a booking on this trip is already paid; cancels unpaid ones and
+    // puts their requests back on the market.
+    const cancelled = await cancelLinkedUnpaidBookings(
+      this.bookingModel,
+      { tripId: trip._id },
+      travelerId,
+      'Trip cancelled by traveler',
+    );
+    if (cancelled.length > 0) {
+      await this.requestModel
+        .updateMany(
+          { _id: { $in: cancelled.map((b) => b.requestId) } },
+          { $set: { status: 'pending' }, $unset: { matchedTripId: 1, matchedTravelerId: 1 } },
+        )
+        .exec();
+    }
     trip.status = 'cancelled';
+    trip.matchedRequestsCount = 0;
     await trip.save();
     return { message: 'Trip cancelled' };
   }

@@ -14,6 +14,9 @@ import {
   UrgencyLevel,
 } from './schemas/request.schema';
 import { isSameId } from '../common/utils/mongo-id.utils';
+import { Booking, type BookingDocument } from '../bookings/schemas/booking.schema';
+import { cancelLinkedUnpaidBookings } from '../bookings/booking-cascade';
+import { Trip, type TripDocument } from '../trips/schemas/trip.schema';
 import { CreateRequestDto } from './dto/create-request.dto';
 import { UpdateRequestDto } from './dto/update-request.dto';
 import { BrowseRequestsQueryDto } from './dto/browse-requests-query.dto';
@@ -36,6 +39,8 @@ function urgencyRank(level: UrgencyLevel | undefined): number {
 export class RequestsService {
   constructor(
     @InjectModel(Request.name) private readonly requestModel: Model<RequestDocument>,
+    @InjectModel(Booking.name) private readonly bookingModel: Model<BookingDocument>,
+    @InjectModel(Trip.name) private readonly tripModel: Model<TripDocument>,
   ) {}
 
   assertCreateBusinessRules(dto: {
@@ -267,6 +272,22 @@ export class RequestsService {
       throw new BadRequestException(
         'Only pending or matched requests can be cancelled',
       );
+    }
+    // Refuses if the request's booking is already paid; cancels unpaid bookings and
+    // frees the traveler's match slot.
+    const cancelled = await cancelLinkedUnpaidBookings(
+      this.bookingModel,
+      { requestId: req._id },
+      requesterId,
+      'Request cancelled by requester',
+    );
+    for (const b of cancelled) {
+      await this.tripModel
+        .updateOne(
+          { _id: b.tripId, matchedRequestsCount: { $gt: 0 } },
+          { $inc: { matchedRequestsCount: -1 } },
+        )
+        .exec();
     }
     req.status = 'cancelled';
     await req.save();

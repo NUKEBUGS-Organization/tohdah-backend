@@ -88,6 +88,27 @@ describe('BookingsService', () => {
   });
 
   describe('createMatch', () => {
+    it('refuses to book your own trip', async () => {
+      requestModel.findById.mockReturnValue({
+        exec: jest.fn().mockResolvedValue({
+          _id: requestOid,
+          requesterId: travelerOid,
+          status: 'pending',
+        }),
+      } as never);
+      tripModel.findById.mockReturnValue({
+        exec: jest.fn().mockResolvedValue(mockTrip()),
+      } as never);
+
+      await expect(
+        service.createMatch(travelerId, {
+          requestId: requestOid.toString(),
+          tripId: tripOid.toString(),
+          offeredFee: 10,
+        }),
+      ).rejects.toThrow('You cannot book your own trip');
+    });
+
     it('creates booking and updates request/trip when valid', async () => {
       const reqDoc = {
         _id: requestOid,
@@ -210,6 +231,24 @@ describe('BookingsService', () => {
   });
 
   describe('acceptBooking', () => {
+    it('refuses to let the traveler accept their own counter-offer', async () => {
+      bookingModel.findById.mockReturnValue({
+        exec: jest.fn().mockResolvedValue({
+          _id: bookingOid,
+          travelerId: travelerOid,
+          requesterId: requesterOid,
+          status: 'countered',
+          offeredFee: 40,
+          counterFee: 400,
+          save: jest.fn(),
+        }),
+      } as never);
+
+      await expect(
+        service.acceptBooking(travelerId, bookingOid.toString()),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
     it('throws ForbiddenException for non-traveler', async () => {
       bookingModel.findById.mockReturnValue({
         exec: jest.fn().mockResolvedValue({
@@ -312,15 +351,21 @@ describe('BookingsService', () => {
 
   describe('submitProofOfDelivery', () => {
     it('throws BadRequestException on wrong confirmation code', async () => {
+      const exec = jest.fn().mockResolvedValue({
+        _id: bookingOid,
+        travelerId: travelerOid,
+        status: 'in_transit',
+        podConfirmationCode: '111111',
+        podFailedAttempts: 0,
+        save: jest.fn(),
+      });
       bookingModel.findById.mockReturnValue({
-        exec: jest.fn().mockResolvedValue({
-          _id: bookingOid,
-          travelerId: travelerOid,
-          status: 'in_transit',
-          podConfirmationCode: '111111',
-          save: jest.fn(),
-        }),
+        select: jest.fn().mockReturnValue({ exec }),
+        exec,
       } as never);
+      (bookingModel as unknown as { updateOne: jest.Mock }).updateOne = jest
+        .fn()
+        .mockReturnValue({ exec: jest.fn().mockResolvedValue({}) });
 
       let err: unknown;
       await service
@@ -332,7 +377,9 @@ describe('BookingsService', () => {
           err = e;
         });
       expect(err).toBeInstanceOf(BadRequestException);
-      expect((err as BadRequestException).message).toBe('Invalid confirmation code');
+      expect((err as BadRequestException).message).toBe(
+        'Invalid confirmation code (4 attempt(s) left)',
+      );
     });
   });
 

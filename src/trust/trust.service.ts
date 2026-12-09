@@ -140,6 +140,9 @@ export class TrustService {
     userId: string,
     field: 'email' | 'phone' | 'id' | 'selfie',
   ): Promise<TrustResult> {
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new NotFoundException('User not found');
+    }
     const updated = await this.usersService.setVerificationFlag(userId, field);
     if (!updated) {
       throw new NotFoundException('User not found');

@@ -114,9 +114,14 @@ export class UploadService implements OnModuleInit {
     return `${this.baseUrl}/uploads/${subdir}/${filename}`;
   }
 
+  /**
+   * @param publicIdPrefix Optional Cloudinary public-id prefix (e.g. the owner's userId) so
+   * ownership can later be checked from the URL, like local file names.
+   */
   async uploadToCloud(
     file: Express.Multer.File,
     folder: UploadSubdir,
+    publicIdPrefix?: string,
   ): Promise<string> {
     if (!this.useCloud) {
       const name =
@@ -137,6 +142,7 @@ export class UploadService implements OnModuleInit {
       const stream = cloudinary.uploader.upload_stream(
         {
           folder: `tohdah/${folder}`,
+          ...(publicIdPrefix ? { public_id: `${publicIdPrefix}-${Date.now()}` } : {}),
           resource_type: 'image',
           transformation: [
             { quality: 'auto', fetch_format: 'auto' },

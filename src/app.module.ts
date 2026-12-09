@@ -18,7 +18,7 @@
  * - AdminModule — admin dashboard, moderation, disputes, impact
  * - UploadModule — image uploads (local or Cloudinary)
  */
-import { Logger, Module } from '@nestjs/common';
+import { type ExecutionContext, Logger, Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MongooseModule } from '@nestjs/mongoose';
@@ -39,6 +39,16 @@ import { UploadModule } from './upload/upload.module';
 import { PaymentsModule } from './payments/payments.module';
 import { RedisModule } from './common/redis/redis.module';
 import { GatewayModule } from './gateway/gateway.module';
+
+/** `@Throttle({ name: ... })` stores its limit under this metadata key (throttler v6). */
+const THROTTLER_LIMIT_KEY = 'THROTTLER:LIMIT';
+
+/** skipIf for a named throttler: skip unless the handler or its class opted in. */
+function onlyWhenDecorated(name: string) {
+  return (ctx: ExecutionContext): boolean =>
+    Reflect.getMetadata(THROTTLER_LIMIT_KEY + name, ctx.getHandler()) === undefined &&
+    Reflect.getMetadata(THROTTLER_LIMIT_KEY + name, ctx.getClass()) === undefined;
+}
 
 @Module({
   imports: [
@@ -78,9 +88,12 @@ import { GatewayModule } from './gateway/gateway.module';
             ttl: config.get<number>('THROTTLE_TTL_MS', 60_000),
             limit: config.get<number>('THROTTLE_LIMIT', 300),
           },
-          { name: 'auth', ttl: 60_000, limit: 5 },
-          { name: 'sensitive', ttl: 60_000, limit: 3 },
-          { name: 'upload', ttl: 60_000, limit: 20 },
+          // Named limits must only apply to routes that opt in with @AuthThrottle(),
+          // @SensitiveThrottle() or @UploadThrottle(). Without skipIf, @nestjs/throttler
+          // v6 enforces every named throttler on every route (e.g. 3 req/min everywhere).
+          { name: 'auth', ttl: 60_000, limit: 5, skipIf: onlyWhenDecorated('auth') },
+          { name: 'sensitive', ttl: 60_000, limit: 3, skipIf: onlyWhenDecorated('sensitive') },
+          { name: 'upload', ttl: 60_000, limit: 20, skipIf: onlyWhenDecorated('upload') },
         ],
       }),
     }),

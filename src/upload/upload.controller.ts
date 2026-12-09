@@ -1,5 +1,6 @@
 import '../env-loader';
 import {
+  BadRequestException,
   Controller,
   Post,
   UploadedFile,
@@ -26,6 +27,22 @@ import {
 } from './upload.service';
 import { UsersService } from '../users/users.service';
 import { BookingsService } from '../bookings/bookings.service';
+
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+
+/** Route param used in a filename: must be a Mongo ObjectId (blocks `../` path traversal). */
+function safeBookingId(req: Request): string {
+  const bid = (req.params as { bookingId?: string }).bookingId ?? '';
+  if (!OBJECT_ID_RE.test(bid)) {
+    throw new BadRequestException('Invalid booking id');
+  }
+  return bid;
+}
+
+/** Remove a rejected upload from local disk (no-op for memory/cloud storage). */
+async function discard(file?: Express.Multer.File): Promise<void> {
+  if (file?.path) await fs.unlink(file.path).catch(() => {});
+}
 
 function imageDiskStorage(
   subdir: UploadSubdir,
@@ -98,12 +115,17 @@ export class UploadController {
       if (file?.path) await fs.unlink(file.path).catch(() => {});
       throw err;
     }
-    const url = await this.uploadService.uploadToCloud(file, 'avatars');
+    const url = await this.uploadService.uploadToCloud(file, 'avatars', user.userId);
 
     const existing = await this.usersService.findById(user.userId);
     const prev = existing?.profilePhoto;
+    // Only delete the previous photo when it is an avatar this same user uploaded
+    // (file names start with their userId). profilePhoto can be any URL, so without
+    // this check a user could point it at someone else's file and get it deleted.
+    const ownAvatar = `/avatars/${user.userId}-`;
     if (
       prev &&
+      prev.includes(ownAvatar) &&
       (prev.startsWith(this.uploadService.getBaseUrl()) ||
         prev.includes('cloudinary.com'))
     ) {
@@ -120,7 +142,7 @@ export class UploadController {
     FileInterceptor(
       'file',
       multerImageOptions('delivery', (req, file) => {
-        const bid = (req.params as { bookingId: string }).bookingId;
+        const bid = safeBookingId(req);
         const ext =
           file.mimetype === 'image/png'
             ? 'png'
@@ -136,11 +158,11 @@ export class UploadController {
     @Param('bookingId') bookingId: string,
     @UploadedFile() file: Express.Multer.File,
   ) {
-    await this.bookingsService.findOneForParty(bookingId, user.userId);
     try {
+      await this.bookingsService.findOneForParty(bookingId, user.userId);
       this.uploadService.validateFile(file);
     } catch (err) {
-      if (file?.path) await fs.unlink(file.path).catch(() => {});
+      await discard(file);
       throw err;
     }
     const url = await this.uploadService.uploadToCloud(file, 'delivery');
@@ -184,7 +206,7 @@ export class UploadController {
     FileInterceptor(
       'file',
       multerImageOptions('chat', (req, file) => {
-        const bid = (req.params as { bookingId: string }).bookingId;
+        const bid = safeBookingId(req);
         const ext =
           file.mimetype === 'image/png'
             ? 'png'
@@ -200,11 +222,11 @@ export class UploadController {
     @Param('bookingId') bookingId: string,
     @UploadedFile() file: Express.Multer.File,
   ) {
-    await this.bookingsService.findOneForParty(bookingId, user.userId);
     try {
+      await this.bookingsService.findOneForParty(bookingId, user.userId);
       this.uploadService.validateFile(file);
     } catch (err) {
-      if (file?.path) await fs.unlink(file.path).catch(() => {});
+      await discard(file);
       throw err;
     }
     const url = await this.uploadService.uploadToCloud(file, 'chat');

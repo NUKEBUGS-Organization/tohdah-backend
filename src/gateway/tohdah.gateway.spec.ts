@@ -11,6 +11,7 @@ describe('TohdahGateway', () => {
     use: jest.Mock;
   };
   let chainTo: { emit: jest.Mock };
+  let bookingModel: { exists: jest.Mock };
 
   const jwtService = {} as JwtService;
   const config = { get: jest.fn() } as unknown as ConfigService;
@@ -41,7 +42,10 @@ describe('TohdahGateway', () => {
       use: jest.fn(),
     };
 
-    gateway = new TohdahGateway(jwtService, config);
+    bookingModel = {
+      exists: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({ _id: 'b' }) }),
+    };
+    gateway = new TohdahGateway(jwtService, config, bookingModel as never);
     gateway.server = mockServer as never;
   });
 
@@ -76,11 +80,29 @@ describe('TohdahGateway', () => {
     expect(gateway.getConnectedUserCount()).toBe(0);
   });
 
-  it('handleJoinChat joins chat room', () => {
-    const socket = createSocket();
-    const res = gateway.handleJoinChat(socket, { bookingId: 'booking-1' });
-    expect(socket.join).toHaveBeenCalledWith('chat:booking-1');
-    expect(res).toEqual({ event: 'chat:joined', bookingId: 'booking-1' });
+  const BOOKING_ID = '507f1f77bcf86cd799439011';
+  const USER_ID = '507f1f77bcf86cd799439012';
+
+  it('handleJoinChat joins chat room for a booking party', async () => {
+    const socket = createSocket({ userId: USER_ID } as Partial<AuthenticatedSocket>);
+    const res = await gateway.handleJoinChat(socket, { bookingId: BOOKING_ID });
+    expect(socket.join).toHaveBeenCalledWith(`chat:${BOOKING_ID}`);
+    expect(res).toEqual({ event: 'chat:joined', bookingId: BOOKING_ID });
+  });
+
+  it('handleJoinChat refuses users who are not on the booking', async () => {
+    bookingModel.exists.mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
+    const socket = createSocket({ userId: USER_ID } as Partial<AuthenticatedSocket>);
+    const res = await gateway.handleJoinChat(socket, { bookingId: BOOKING_ID });
+    expect(socket.join).not.toHaveBeenCalled();
+    expect(res).toMatchObject({ event: 'chat:error' });
+  });
+
+  it('handleJoinChat refuses invalid booking ids', async () => {
+    const socket = createSocket({ userId: USER_ID } as Partial<AuthenticatedSocket>);
+    const res = await gateway.handleJoinChat(socket, { bookingId: '../x' });
+    expect(socket.join).not.toHaveBeenCalled();
+    expect(res).toMatchObject({ event: 'chat:error' });
   });
 
   it('emitNewMessage calls server.to(chat:bookingId).emit', () => {

@@ -21,6 +21,7 @@ import type { ResolveDisputeDto } from './dto/resolve-dispute.dto';
 import { PaymentsService } from '../payments/payments.service';
 import { RedisService } from '../common/redis/redis.service';
 import { TohdahGateway } from '../gateway/tohdah.gateway';
+import { escapeRegex } from '../common/utils/mongo-id.utils';
 
 function startOfUtcDay(d: Date): Date {
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
@@ -318,6 +319,7 @@ export class AdminService {
     target.suspensionReason = reason;
     target.suspendedAt = new Date();
     await target.save();
+    await this.redisService.deleteAllRefreshTokens(targetUserId);
     return { message: 'User suspended', userId: targetUserId };
   }
 
@@ -374,7 +376,7 @@ export class AdminService {
 
     const filter: Record<string, unknown> = {};
     if (query.search?.trim()) {
-      const rx = new RegExp(query.search.trim(), 'i');
+      const rx = new RegExp(escapeRegex(query.search.trim()), 'i');
       filter.$or = [{ fullName: rx }, { email: rx }];
     }
     if (query.role === 'user') {
@@ -524,10 +526,10 @@ export class AdminService {
     const filter: Record<string, unknown> = {};
     if (query.status) filter.status = query.status;
     if (query.origin?.trim()) {
-      filter.origin = new RegExp(query.origin.trim(), 'i');
+      filter.origin = new RegExp(escapeRegex(query.origin.trim()), 'i');
     }
     if (query.destination?.trim()) {
-      filter.destination = new RegExp(query.destination.trim(), 'i');
+      filter.destination = new RegExp(escapeRegex(query.destination.trim()), 'i');
     }
     if (query.travelerId && Types.ObjectId.isValid(query.travelerId)) {
       filter.travelerId = new Types.ObjectId(query.travelerId);
@@ -571,9 +573,9 @@ export class AdminService {
     if (query.status) filter.status = query.status;
     if (query.type) filter.type = query.type;
     if (query.urgencyLevel) filter.urgencyLevel = query.urgencyLevel;
-    if (query.origin?.trim()) filter.origin = new RegExp(query.origin.trim(), 'i');
+    if (query.origin?.trim()) filter.origin = new RegExp(escapeRegex(query.origin.trim()), 'i');
     if (query.destination?.trim()) {
-      filter.destination = new RegExp(query.destination.trim(), 'i');
+      filter.destination = new RegExp(escapeRegex(query.destination.trim()), 'i');
     }
     if (query.requesterId && Types.ObjectId.isValid(query.requesterId)) {
       filter.requesterId = new Types.ObjectId(query.requesterId);

@@ -1,3 +1,4 @@
+import { PublicStatsController } from './public-stats.controller';
 import { Module, forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { User, UserSchema } from './schemas/user.schema';
@@ -23,7 +24,7 @@ import { AuthModule } from '../auth/auth.module';
     ]),
     forwardRef(() => AuthModule),
   ],
-  controllers: [UsersController],
+  controllers: [UsersController, PublicStatsController],
   providers: [UsersService],
   exports: [UsersService, MongooseModule],
 })

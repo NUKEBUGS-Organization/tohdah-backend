@@ -1,5 +1,6 @@
 import { Controller, Get, Param, Patch, Body, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { AdminGuard } from '../auth/guards/admin.guard';
 import { SkipAllThrottlers } from '../common/decorators/throttle.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { RequestUser } from '../auth/strategies/jwt-access.strategy';
@@ -30,11 +31,12 @@ export class TrustController {
   }
 
   /**
-   * Stub only — see TrustService.verifyFieldStub. Replace with webhook-driven
-   * verification in production.
+   * Admin-only manual verification (after reviewing the user's documents).
+   * Users can no longer mark themselves verified; replace with KYC / OTP webhooks later.
    */
-  @Patch('verify')
-  verifyStub(@CurrentUser() user: RequestUser, @Body() dto: VerifyFieldDto) {
-    return this.trustService.verifyFieldStub(user.userId, dto.field);
+  @Patch('verify/:userId')
+  @UseGuards(AdminGuard)
+  verifyByAdmin(@Param('userId') userId: string, @Body() dto: VerifyFieldDto) {
+    return this.trustService.verifyFieldStub(userId, dto.field);
   }
 }
