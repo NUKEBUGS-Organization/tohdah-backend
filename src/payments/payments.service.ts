@@ -1,40 +1,48 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import Stripe from 'stripe';
+import { StripeService, toMinor } from '../common/stripe/stripe.service';
+import type { CaptureDetails } from '../escrow/escrow.service';
 
 /** Narrow shape used after `webhooks.constructEvent` verification. */
 export type StripeVerifiedEvent = {
+  id: string;
   type: string;
-  data: { object: { id: string; metadata?: Record<string, string> } };
+  account?: string;
+  data: {
+    object: Record<string, unknown> & {
+      id: string;
+      metadata?: Record<string, string>;
+    };
+  };
 };
 
 @Injectable()
 export class PaymentsService {
-  private stripeClient: InstanceType<typeof Stripe> | null = null;
+  constructor(
+    private readonly config: ConfigService,
+    private readonly stripeService: StripeService,
+  ) {}
 
-  constructor(private readonly config: ConfigService) {}
-
-  private getStripe(): InstanceType<typeof Stripe> {
-    const secret = this.config.get<string>('STRIPE_SECRET_KEY')?.trim();
-    if (!secret) {
-      throw new BadRequestException('Stripe is not configured');
-    }
-    if (!this.stripeClient) {
-      this.stripeClient = new Stripe(secret, { typescript: true });
-    }
-    return this.stripeClient;
-  }
-
+  /**
+   * Charge the sender into the platform account. Funds stay there (escrow) until the
+   * booking is released; `transfer_group` links the later payout transfer to this charge.
+   */
   async createPaymentIntent(params: {
     amount: number;
     currency: string;
     bookingId: string;
+    bookingRef?: string;
     requesterId: string;
   }): Promise<{ clientSecret: string; paymentIntentId: string }> {
-    const stripe = this.getStripe();
+    const stripe = this.stripeService.stripe;
     const intent = await stripe.paymentIntents.create({
-      amount: Math.round(params.amount * 100),
+      amount: toMinor(params.amount),
       currency: params.currency.toLowerCase(),
+      automatic_payment_methods: { enabled: true },
+      transfer_group: `booking_${params.bookingId}`,
+      description: params.bookingRef
+        ? `Tohdah booking ${params.bookingRef}`
+        : 'Tohdah booking',
       metadata: {
         bookingId: params.bookingId,
         requesterId: params.requesterId,
@@ -46,10 +54,11 @@ export class PaymentsService {
     };
   }
 
-  async resolveSucceededPaymentBookingId(
+  /** Verifies with Stripe that the PaymentIntent succeeded and returns what was captured. */
+  async getSucceededCapture(
     paymentIntentId: string,
-  ): Promise<string> {
-    const stripe = this.getStripe();
+  ): Promise<{ bookingId: string; capture: CaptureDetails }> {
+    const stripe = this.stripeService.stripe;
     const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
     if (intent.status !== 'succeeded') {
       throw new BadRequestException(
@@ -60,37 +69,31 @@ export class PaymentsService {
     if (!bookingId) {
       throw new BadRequestException('PaymentIntent missing bookingId metadata');
     }
-    return bookingId;
-  }
-
-  /** @deprecated use resolveSucceededPaymentBookingId */
-  async handlePaymentSuccess(paymentIntentId: string): Promise<string> {
-    return this.resolveSucceededPaymentBookingId(paymentIntentId);
-  }
-
-  async refundPayment(params: {
-    paymentIntentId: string;
-    amount?: number;
-  }): Promise<void> {
-    const stripe = this.getStripe();
-    await stripe.refunds.create({
-      payment_intent: params.paymentIntentId,
-      ...(params.amount !== undefined && params.amount !== null
-        ? { amount: Math.round(params.amount * 100) }
-        : {}),
-    });
+    const charge = intent.latest_charge;
+    return {
+      bookingId,
+      capture: {
+        paymentIntentId: intent.id,
+        amountCents: intent.amount_received || intent.amount,
+        currency: intent.currency,
+        chargeId: typeof charge === 'string' ? charge : charge?.id,
+      },
+    };
   }
 
   constructWebhookEvent(
     payload: Buffer,
     signature: string,
   ): StripeVerifiedEvent {
-    const stripe = this.getStripe();
-    const secret = this.config.getOrThrow<string>('STRIPE_WEBHOOK_SECRET');
+    const stripe = this.stripeService.stripe;
+    const secret = this.config.get<string>('STRIPE_WEBHOOK_SECRET')?.trim();
+    if (!secret) {
+      throw new BadRequestException('STRIPE_WEBHOOK_SECRET is not configured');
+    }
     return stripe.webhooks.constructEvent(
       payload,
       signature,
       secret,
-    ) as StripeVerifiedEvent;
+    ) as unknown as StripeVerifiedEvent;
   }
 }

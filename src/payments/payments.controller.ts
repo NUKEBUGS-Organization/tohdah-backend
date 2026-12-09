@@ -21,6 +21,7 @@ import { SkipAllThrottlers } from '../common/decorators/throttle.decorator';
 import { isSameId } from '../common/utils/mongo-id.utils';
 import { ConfirmPaymentDto } from './dto/confirm-payment.dto';
 import { PaymentsService } from './payments.service';
+import { PayoutsService } from '../escrow/payouts.service';
 
 @Controller('payments')
 export class PaymentsController {
@@ -28,6 +29,7 @@ export class PaymentsController {
     private readonly paymentsService: PaymentsService,
     private readonly bookingsService: BookingsService,
     private readonly config: ConfigService,
+    private readonly payoutsService: PayoutsService,
   ) {}
 
   @SkipAllThrottlers()
@@ -42,9 +44,7 @@ export class PaymentsController {
       user.userId,
     );
     if (booking.status !== 'confirmed') {
-      throw new BadRequestException(
-        'Booking must be confirmed before payment',
-      );
+      throw new BadRequestException('Booking must be confirmed before payment');
     }
     if (!isSameId(booking.requesterId, user.userId)) {
       throw new ForbiddenException('Only the requester can initiate payment');
@@ -58,6 +58,7 @@ export class PaymentsController {
       amount: fee,
       currency,
       bookingId: booking._id.toString(),
+      bookingRef: booking.bookingRef,
       requesterId: user.userId,
     });
   }
@@ -73,9 +74,8 @@ export class PaymentsController {
     @CurrentUser() user: RequestUser,
     @Body() dto: ConfirmPaymentDto,
   ) {
-    const bookingId = await this.paymentsService.resolveSucceededPaymentBookingId(
-      dto.paymentIntentId,
-    );
+    const { bookingId, capture } =
+      await this.paymentsService.getSucceededCapture(dto.paymentIntentId);
     const booking = await this.bookingsService.findOneForParty(
       bookingId,
       user.userId,
@@ -83,10 +83,7 @@ export class PaymentsController {
     if (!isSameId(booking.requesterId, user.userId)) {
       throw new ForbiddenException('Only the requester can confirm payment');
     }
-    await this.bookingsService.markAsPaidFromWebhook(
-      bookingId,
-      dto.paymentIntentId,
-    );
+    await this.bookingsService.markAsPaidFromWebhook(bookingId, capture);
     return this.bookingsService.findOneForParty(bookingId, user.userId);
   }
 
@@ -110,12 +107,40 @@ export class PaymentsController {
       throw new BadRequestException('Invalid webhook signature');
     }
 
-    if (event.type === 'payment_intent.succeeded') {
-      const intent = event.data.object;
-      const bookingId = await this.paymentsService.resolveSucceededPaymentBookingId(
-        intent.id,
-      );
-      await this.bookingsService.markAsPaidFromWebhook(bookingId, intent.id);
+    const obj = event.data.object;
+    switch (event.type) {
+      case 'payment_intent.succeeded': {
+        const { bookingId, capture } =
+          await this.paymentsService.getSucceededCapture(obj.id);
+        await this.bookingsService.markAsPaidFromWebhook(bookingId, capture);
+        break;
+      }
+      case 'payment_intent.payment_failed': {
+        const err = obj.last_payment_error as
+          | { message?: string }
+          | null
+          | undefined;
+        if (obj.metadata?.bookingId) {
+          await this.bookingsService.notifyPaymentFailed(
+            obj.metadata.bookingId,
+            err?.message,
+          );
+        }
+        break;
+      }
+      case 'account.updated': {
+        // Connected (traveler) account finished onboarding or changed status.
+        await this.payoutsService.handleStripeAccountUpdated(obj.id);
+        break;
+      }
+      case 'charge.dispute.created': {
+        const pi = obj.payment_intent;
+        if (typeof pi === 'string')
+          await this.bookingsService.handleChargeback(pi);
+        break;
+      }
+      default:
+        break;
     }
     return { received: true };
   }

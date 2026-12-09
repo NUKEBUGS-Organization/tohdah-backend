@@ -18,6 +18,22 @@ export type LoyaltyTier = (typeof LOYALTY_TIERS)[number];
 export const AUTH_PROVIDERS = ['local', 'google'] as const;
 export type AuthProvider = (typeof AUTH_PROVIDERS)[number];
 
+/** Traveler payout settings, stored on the user. */
+export type UserPayoutSettings = {
+  /** ISO 3166-1 alpha-2, e.g. CA, IN. */
+  country?: string;
+  /** `stripe_connect` or a manual method (paypal, razorpay, remitly, wipay, bank_transfer). */
+  method?: string;
+  /** Manual methods: where to send money (PayPal email, UPI id, phone…). */
+  handle?: string;
+  stripeAccountId?: string;
+  /** True once Stripe says the connected account can receive transfers. */
+  stripePayoutsEnabled?: boolean;
+  /** Stripe still needs information from the user. */
+  stripeRequirementsDue?: boolean;
+  updatedAt?: Date;
+};
+
 @Schema({ timestamps: true })
 export class User {
   @Prop({ required: true, trim: true })
@@ -141,6 +157,10 @@ export class User {
   /** FCM device tokens (web/mobile); $addToSet on register. */
   @Prop({ type: [String], default: [] })
   fcmTokens: string[];
+
+  /** How this user is paid as a traveler (see ESCROW.md). */
+  @Prop({ type: Object, required: false, default: undefined })
+  payout?: UserPayoutSettings;
 }
 
 export const UserSchema = SchemaFactory.createForClass(User);

@@ -23,6 +23,7 @@ import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MongooseModule } from '@nestjs/mongoose';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { StripeModule } from './common/stripe/stripe.module';
 import { AppController } from './app.controller';
 import { AuthModule } from './auth/auth.module';
 import { BookingsModule } from './bookings/bookings.module';
@@ -97,6 +98,7 @@ function onlyWhenDecorated(name: string) {
         ],
       }),
     }),
+    StripeModule,
     UsersModule,
     AuthModule,
     OnboardingModule,

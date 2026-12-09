@@ -47,6 +47,12 @@ export class BookingsController {
     return this.bookingsService.findOneForParty(id, user.userId);
   }
 
+  /** Escrow status, payout status and money ledger for this booking. */
+  @Get(':id/escrow')
+  escrow(@CurrentUser() user: RequestUser, @Param('id') id: string) {
+    return this.bookingsService.getEscrow(id, user.userId);
+  }
+
   @Post(':id/accept')
   accept(@CurrentUser() user: RequestUser, @Param('id') id: string) {
     return this.bookingsService.acceptBooking(user.userId, id);

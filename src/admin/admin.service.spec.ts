@@ -33,8 +33,8 @@ describe('AdminService', () => {
   let notificationsService: {
     createNotification: jest.Mock;
   };
-  let paymentsService: { refundPayment: jest.Mock };
-  let gateway: { getConnectedUserCount: jest.Mock };
+  let escrowService: { refund: jest.Mock; release: jest.Mock };
+  let gateway: { getConnectedUserCount: jest.Mock; emitBookingUpdate: jest.Mock };
 
   beforeEach(() => {
     userModel = {
@@ -79,14 +79,19 @@ describe('AdminService', () => {
     notificationsService = {
       createNotification: jest.fn().mockResolvedValue({}),
     };
-    paymentsService = {
-      refundPayment: jest.fn().mockResolvedValue(undefined),
+    escrowService = {
+      refund: jest.fn().mockResolvedValue({ refundedCents: 4000, payout: null }),
+      release: jest.fn().mockResolvedValue(null),
     };
+    requestModel['findByIdAndUpdate'] = jest.fn().mockReturnValue({
+      exec: jest.fn().mockResolvedValue(null),
+    });
     redisService = {
       deleteAllRefreshTokens: jest.fn().mockResolvedValue(undefined),
     };
     gateway = {
       getConnectedUserCount: jest.fn().mockReturnValue(0),
+      emitBookingUpdate: jest.fn(),
     };
 
     service = new AdminService(
@@ -96,8 +101,9 @@ describe('AdminService', () => {
       requestModel as never,
       usersService as never,
       notificationsService as never,
-      paymentsService as never,
       redisService as never,
+      escrowService as never,
+      {} as never,
       gateway as never,
     );
   });
@@ -197,53 +203,75 @@ describe('AdminService', () => {
     expect(redisService.deleteAllRefreshTokens).toHaveBeenCalledWith(uid);
   });
 
-  it('resolveDispute refund_requester sets cancelled and refundAmount', async () => {
-    const save = jest.fn().mockResolvedValue(undefined);
-    const booking = {
+  function disputedBooking(extra: Record<string, unknown> = {}) {
+    const doc: Record<string, unknown> = {
+      _id: new Types.ObjectId(),
       status: 'disputed',
+      escrowStatus: 'frozen',
       agreedFee: 40,
-      offeredFee: 25,
       paymentIntentId: 'pi_test_1',
-      save,
+      requesterId: new Types.ObjectId(),
+      travelerId: new Types.ObjectId(),
+      requestId: new Types.ObjectId(),
+      ...extra,
     };
-    bookingModel.findById.mockReturnValue({
-      exec: jest.fn().mockResolvedValue(booking),
+    doc.save = jest.fn().mockResolvedValue(undefined);
+    doc.toObject = () => ({ ...doc });
+    bookingModel.findById.mockReturnValue({ exec: jest.fn().mockResolvedValue(doc) });
+    return doc;
+  }
+
+  it('resolveDispute refund_requester refunds through escrow, cancels and notifies both parties', async () => {
+    const booking = disputedBooking();
+    const dto: ResolveDisputeDto = { resolution: 'refund_requester', notes: 'Full refund' };
+    // escrow marks it refunded
+    escrowService.refund.mockImplementation(async () => {
+      booking.escrowStatus = 'refunded';
+      return { refundedCents: 4000, payout: null };
     });
 
-    const dto: ResolveDisputeDto = {
-      resolution: 'refund_requester',
-      notes: 'Full refund',
-    };
+    await service.resolveDispute(adminOid, String(booking._id), dto);
 
-    await service.resolveDispute(adminOid, 'booking-id', dto);
-
+    expect(escrowService.refund).toHaveBeenCalledWith(booking._id, expect.objectContaining({ amountCents: undefined }));
     expect(booking.status).toBe('cancelled');
-    expect(booking.refundAmount).toBe(40);
     expect(booking.disputeResolution).toBe('Full refund');
-    expect(save).toHaveBeenCalled();
-    expect(paymentsService.refundPayment).toHaveBeenCalledWith({
-      paymentIntentId: 'pi_test_1',
-      amount: undefined,
-    });
+    expect(booking.save).toHaveBeenCalled();
+    expect(notificationsService.createNotification).toHaveBeenCalledTimes(2);
   });
 
-  it('resolveDispute release_traveler sets completed', async () => {
-    const save = jest.fn().mockResolvedValue(undefined);
-    const booking = {
-      status: 'disputed',
-      save,
-    };
-    bookingModel.findById.mockReturnValue({
-      exec: jest.fn().mockResolvedValue(booking),
+  it('resolveDispute partial_refund sends cents and completes the booking', async () => {
+    const booking = disputedBooking();
+    escrowService.refund.mockImplementation(async () => {
+      booking.escrowStatus = 'partially_refunded';
+      return { refundedCents: 1050, payout: null };
     });
+    await service.resolveDispute(adminOid, String(booking._id), {
+      resolution: 'partial_refund',
+      refundAmount: 10.5,
+      notes: 'half',
+    });
+    expect(escrowService.refund).toHaveBeenCalledWith(booking._id, expect.objectContaining({ amountCents: 1050 }));
+    expect(booking.status).toBe('completed');
+  });
 
-    await service.resolveDispute(adminOid, 'bid', {
+  it('resolveDispute release_traveler releases escrow and completes', async () => {
+    const booking = disputedBooking();
+    await service.resolveDispute(adminOid, String(booking._id), {
       resolution: 'release_traveler',
       notes: 'ok',
     });
-
+    expect(escrowService.release).toHaveBeenCalled();
     expect(booking.status).toBe('completed');
-    expect(save).toHaveBeenCalled();
+  });
+
+  it('resolveDispute keeps the dispute open when the refund fails', async () => {
+    const booking = disputedBooking();
+    escrowService.refund.mockRejectedValue(new Error('card_declined'));
+    await expect(
+      service.resolveDispute(adminOid, String(booking._id), { resolution: 'refund_requester', notes: 'x' }),
+    ).rejects.toThrow('Escrow refund failed');
+    expect(booking.status).toBe('disputed');
+    expect(booking.save).not.toHaveBeenCalled();
   });
 
   it('approveSupport sets adminApprovalStatus and notifies', async () => {

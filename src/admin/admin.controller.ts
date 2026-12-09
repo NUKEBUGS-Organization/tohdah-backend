@@ -19,6 +19,10 @@ import { UpdateUserRoleDto } from './dto/update-user-role.dto';
 import { ResolveDisputeDto } from './dto/resolve-dispute.dto';
 import { ApproveSupportDto, RejectSupportDto } from './dto/support-notes.dto';
 import { AdminUsersQueryDto } from './dto/admin-users-query.dto';
+import { MarkPayoutPaidDto } from '../escrow/dto/payout.dto';
+import { PAYOUT_STATUSES } from '../escrow/schemas/payout.schema';
+import { EscrowService } from '../escrow/escrow.service';
+import { PayoutsService } from '../escrow/payouts.service';
 
 function optInt(v?: string): number | undefined {
   if (v === undefined || v === '') return undefined;
@@ -36,7 +40,38 @@ function optBool(v?: string): boolean | undefined {
 @Controller('admin')
 @UseGuards(AdminGuard)
 export class AdminController {
-  constructor(private readonly adminService: AdminService) {}
+  constructor(
+    private readonly adminService: AdminService,
+    private readonly payoutsService: PayoutsService,
+    private readonly escrowService: EscrowService,
+  ) {}
+
+  // ---- Escrow & payouts ----
+
+  @Get('escrow/summary')
+  escrowSummary() {
+    return this.escrowService.summary();
+  }
+
+  @Get('payouts')
+  listPayouts(@Query() q: Record<string, string | undefined>) {
+    const status = (PAYOUT_STATUSES as readonly string[]).includes(q.status ?? '') ? q.status : undefined;
+    return this.payoutsService.adminList({ status, page: optInt(q.page), limit: optInt(q.limit) });
+  }
+
+  @Post('payouts/:payoutId/mark-paid')
+  markPayoutPaid(
+    @CurrentUser() admin: RequestUser,
+    @Param('payoutId') payoutId: string,
+    @Body() dto: MarkPayoutPaidDto,
+  ) {
+    return this.payoutsService.markPaid(admin.userId, payoutId, dto);
+  }
+
+  @Post('payouts/:payoutId/retry')
+  retryPayout(@Param('payoutId') payoutId: string) {
+    return this.payoutsService.retry(payoutId);
+  }
 
   @Get('stats')
   getStats() {

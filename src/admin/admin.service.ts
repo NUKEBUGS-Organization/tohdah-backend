@@ -18,7 +18,9 @@ import {
 import { UsersService } from '../users/users.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import type { ResolveDisputeDto } from './dto/resolve-dispute.dto';
-import { PaymentsService } from '../payments/payments.service';
+import { EscrowService } from '../escrow/escrow.service';
+import { PayoutsService } from '../escrow/payouts.service';
+import { toMinor } from '../common/stripe/stripe.service';
 import { RedisService } from '../common/redis/redis.service';
 import { TohdahGateway } from '../gateway/tohdah.gateway';
 import { escapeRegex } from '../common/utils/mongo-id.utils';
@@ -66,8 +68,9 @@ export class AdminService {
     private readonly requestModel: Model<RequestDocument>,
     private readonly usersService: UsersService,
     private readonly notificationsService: NotificationsService,
-    private readonly paymentsService: PaymentsService,
     private readonly redisService: RedisService,
+    private readonly escrowService: EscrowService,
+    private readonly payoutsService: PayoutsService,
     private readonly gateway: TohdahGateway,
   ) {}
 
@@ -684,89 +687,98 @@ export class AdminService {
     bookingId: string,
     dto: ResolveDisputeDto,
   ) {
-    if (dto.resolution === 'partial_refund') {
-      if (dto.refundAmount === undefined || dto.refundAmount === null) {
-        throw new BadRequestException(
-          'refundAmount is required for partial_refund',
-        );
-      }
-    }
-
+    if (!Types.ObjectId.isValid(bookingId)) throw new NotFoundException('Booking not found');
     const booking = await this.bookingModel.findById(bookingId).exec();
     if (!booking) throw new NotFoundException('Booking not found');
     if (booking.status !== 'disputed') {
       throw new BadRequestException('Booking is not in disputed status');
     }
+    const funded =
+      ['held', 'frozen'].includes(booking.escrowStatus ?? 'none') ||
+      ((booking.escrowStatus ?? 'none') === 'none' && !!booking.paymentIntentId);
 
-    booking.disputeResolution = dto.notes;
-    booking.disputeResolvedAt = new Date();
-    booking.disputeResolvedBy = new Types.ObjectId(adminUserId);
-
-    switch (dto.resolution) {
-      case 'refund_requester': {
-        const amt =
-          dto.refundAmount ??
-          booking.agreedFee ??
-          booking.counterFee ??
-          booking.offeredFee;
-        booking.refundAmount = amt;
-        booking.status = 'cancelled';
-        break;
+    let refundCents: number | undefined;
+    if (dto.resolution === 'partial_refund') {
+      if (dto.refundAmount === undefined || dto.refundAmount === null || dto.refundAmount <= 0) {
+        throw new BadRequestException('refundAmount (> 0) is required for partial_refund');
       }
-      case 'partial_refund': {
-        booking.refundAmount = dto.refundAmount!;
-        booking.status = 'cancelled';
-        break;
-      }
-      case 'release_traveler': {
-        booking.status = 'completed';
-        booking.completedAt = booking.completedAt ?? new Date();
-        break;
-      }
-      case 'no_action': {
-        booking.status = 'completed';
-        booking.completedAt = booking.completedAt ?? new Date();
-        break;
-      }
-      default:
-        throw new BadRequestException('Invalid resolution');
+      refundCents = toMinor(dto.refundAmount);
+    } else if (dto.resolution === 'refund_requester' && dto.refundAmount != null) {
+      refundCents = toMinor(dto.refundAmount);
     }
 
-    if (
-      (dto.resolution === 'partial_refund' ||
-        dto.resolution === 'refund_requester') &&
-      booking.paymentIntentId
-    ) {
-      let refundDollars: number | undefined;
-      if (dto.resolution === 'partial_refund') {
-        refundDollars = dto.refundAmount!;
-      } else if (
-        dto.refundAmount !== undefined &&
-        dto.refundAmount !== null
-      ) {
-        refundDollars = dto.refundAmount;
-      }
+    // 1) Move money. If Stripe fails, nothing is saved and the dispute stays open.
+    const refunding = dto.resolution === 'refund_requester' || dto.resolution === 'partial_refund';
+    if (funded) {
       try {
-        await this.paymentsService.refundPayment({
-          paymentIntentId: booking.paymentIntentId,
-          amount: refundDollars,
-        });
+        if (refunding) {
+          await this.escrowService.refund(booking._id, {
+            amountCents: refundCents,
+            reason: `Dispute resolved by admin: ${dto.resolution}`,
+          });
+        } else {
+          await this.escrowService.release(booking._id, `Dispute resolved by admin: ${dto.resolution}`);
+        }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        throw new BadRequestException(`Stripe refund failed: ${msg}`);
+        throw new BadRequestException(`Escrow ${refunding ? 'refund' : 'release'} failed: ${msg}`);
       }
-    } else if (
-      (dto.resolution === 'partial_refund' ||
-        dto.resolution === 'refund_requester') &&
-      !booking.paymentIntentId
-    ) {
-      this.logger.warn(
-        `Dispute ${bookingId} resolved with refund but no paymentIntentId; skipping Stripe`,
-      );
+    } else {
+      this.logger.warn(`Dispute ${bookingId} resolved with no funded escrow; no money moved`);
     }
 
-    await booking.save();
-    return { message: 'Dispute resolved', booking };
+    // 2) Record the outcome (re-read: escrow updated the document in the meantime).
+    const fresh = (await this.bookingModel.findById(booking._id).exec())!;
+    fresh.disputeResolution = dto.notes;
+    fresh.disputeResolvedAt = new Date();
+    fresh.disputeResolvedBy = new Types.ObjectId(adminUserId);
+    const fullRefund = refunding && fresh.escrowStatus !== 'partially_refunded';
+    if (fullRefund) {
+      fresh.status = 'cancelled';
+      fresh.cancelledAt = fresh.cancelledAt ?? new Date();
+    } else {
+      fresh.status = 'completed';
+      fresh.completedAt = fresh.completedAt ?? new Date();
+    }
+    if (!funded && refunding) {
+      fresh.refundAmount = dto.refundAmount ?? undefined;
+    }
+    await fresh.save();
+
+    await this.requestModel
+      .findByIdAndUpdate(fresh.requestId, {
+        $set: { status: fullRefund ? 'cancelled' : 'completed' },
+      })
+      .exec();
+
+    const outcome: Record<string, string> = {
+      refund_requester: 'The sender has been refunded.',
+      partial_refund: 'The sender received a partial refund and the rest was released to the traveler.',
+      release_traveler: 'Payment has been released to the traveler.',
+      no_action: 'The booking was closed and payment released to the traveler.',
+    };
+    for (const uid of [fresh.requesterId, fresh.travelerId]) {
+      try {
+        await this.notificationsService.createNotification({
+          userId: uid,
+          type: 'dispute_raised',
+          title: 'Dispute resolved',
+          body: `${outcome[dto.resolution] ?? 'The dispute has been resolved.'} Note from support: ${dto.notes}`,
+          metadata: { bookingId: String(fresh._id), resolution: dto.resolution },
+        });
+      } catch (err) {
+        this.logger.warn(`Dispute notification failed: ${String(err)}`);
+      }
+    }
+    try {
+      const payload = fresh.toObject() as unknown as Record<string, unknown>;
+      delete payload.podConfirmationCode;
+      this.gateway.emitBookingUpdate(String(fresh.requesterId), String(fresh.travelerId), payload);
+    } catch {
+      /* realtime is best-effort */
+    }
+
+    return { message: 'Dispute resolved', booking: fresh };
   }
 
   async listSupportRequests(query: {
@@ -1156,3 +1168,4 @@ export class AdminService {
     };
   }
 }
+

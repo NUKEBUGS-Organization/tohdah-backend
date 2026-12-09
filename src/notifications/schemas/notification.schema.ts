@@ -19,6 +19,11 @@ export const NOTIFICATION_TYPES = [
   'review_request',
   'support_request_approved',
   'otp_verified',
+  'payment_failed',
+  'escrow_released',
+  'escrow_refunded',
+  'payout_sent',
+  'payout_action_required',
 ] as const;
 export type NotificationType = (typeof NOTIFICATION_TYPES)[number];
 

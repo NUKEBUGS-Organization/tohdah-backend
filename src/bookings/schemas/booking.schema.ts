@@ -16,6 +16,16 @@ export const BOOKING_STATUSES = [
 ] as const;
 export type BookingStatus = (typeof BOOKING_STATUSES)[number];
 
+export const ESCROW_STATUSES = [
+  'none',
+  'held',
+  'frozen',
+  'released',
+  'refunded',
+  'partially_refunded',
+] as const;
+export type EscrowStatus = (typeof ESCROW_STATUSES)[number];
+
 @Schema({ timestamps: true })
 export class Booking {
   @Prop({ required: true, unique: true, trim: true })
@@ -119,6 +129,26 @@ export class Booking {
   /** Stripe PaymentIntent id (set when payment succeeds via webhook). */
   @Prop({ required: false, trim: true })
   paymentIntentId?: string;
+
+  // ---- Escrow (see ESCROW.md) ----
+
+  @Prop({ type: String, enum: ESCROW_STATUSES, default: 'none', index: true })
+  escrowStatus: EscrowStatus;
+
+  /** Amount captured from the sender, minor units. */
+  @Prop({ type: Number, required: false })
+  escrowAmountCents?: number;
+
+  /** Stripe charge funding this booking (used as source_transaction for transfers). */
+  @Prop({ required: false, trim: true })
+  stripeChargeId?: string;
+
+  /** When escrow is released automatically if the sender does not confirm or dispute. */
+  @Prop({ type: Date, required: false, index: true })
+  autoReleaseAt?: Date;
+
+  @Prop({ type: Date, required: false })
+  escrowReleasedAt?: Date;
 }
 
 export const BookingSchema = SchemaFactory.createForClass(Booking);

@@ -9,7 +9,7 @@ import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
 import { AdminGuard } from '../auth/guards/admin.guard';
 import { SuperAdminGuard } from '../auth/guards/superadmin.guard';
-import { PaymentsModule } from '../payments/payments.module';
+import { EscrowModule } from '../escrow/escrow.module';
 import { GatewayModule } from '../gateway/gateway.module';
 
 @Module({
@@ -20,7 +20,7 @@ import { GatewayModule } from '../gateway/gateway.module';
     RequestsModule,
     BookingsModule,
     NotificationsModule,
-    PaymentsModule,
+    EscrowModule,
     GatewayModule,
   ],
   controllers: [AdminController],

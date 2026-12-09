@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   GoneException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -19,6 +20,7 @@ import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { PayBookingDto } from './dto/pay-booking.dto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { TohdahGateway } from '../gateway/tohdah.gateway';
+import { EscrowService, type CaptureDetails } from '../escrow/escrow.service';
 import {
   isBookingParty,
   isSameId,
@@ -58,6 +60,8 @@ const POPULATE_MY_BOOKINGS = [
 
 @Injectable()
 export class BookingsService {
+  private readonly logger = new Logger(BookingsService.name);
+
   constructor(
     @InjectModel(Booking.name) private readonly bookingModel: Model<BookingDocument>,
     @InjectModel(Trip.name) private readonly tripModel: Model<TripDocument>,
@@ -65,6 +69,7 @@ export class BookingsService {
     private readonly requestModel: Model<RequestDocument>,
     private readonly notificationsService: NotificationsService,
     private readonly gateway: TohdahGateway,
+    private readonly escrow: EscrowService,
   ) {}
 
   private emitBookingUpdate(booking: BookingDocument): void {
@@ -398,10 +403,15 @@ export class BookingsService {
     );
   }
 
+  /**
+   * Sender's payment succeeded (Stripe webhook or client confirm): booking becomes `paid`
+   * and the money is recorded as held in escrow. Idempotent.
+   */
   async markAsPaidFromWebhook(
     bookingId: string,
-    paymentIntentId: string,
+    capture: CaptureDetails,
   ): Promise<void> {
+    const paymentIntentId = capture.paymentIntentId;
     if (!Types.ObjectId.isValid(bookingId)) {
       return;
     }
@@ -418,6 +428,7 @@ export class BookingsService {
 
     booking.paymentIntentId = paymentIntentId;
     booking.status = 'paid';
+    await this.escrow.recordCapture(booking, capture);
     await booking.save();
 
     const bid = booking._id.toString();
@@ -425,8 +436,8 @@ export class BookingsService {
       this.notificationsService.createNotification({
         userId: booking.travelerId,
         type: 'payment_received',
-        title: 'Payment received',
-        body: 'Payment has been captured for your delivery.',
+        title: 'Payment secured in escrow',
+        body: 'The sender has paid. The money is held safely and released to you after delivery is confirmed.',
         metadata: {
           bookingId: bid,
           agreedFee: booking.agreedFee,
@@ -508,6 +519,11 @@ export class BookingsService {
     booking.podPhotoUrl = dto.podPhotoUrl;
     booking.podSubmittedAt = new Date();
     booking.status = 'delivered';
+    // Sender has until this time to confirm or dispute; then escrow is released automatically.
+    booking.autoReleaseAt = this.escrow.autoReleaseDate(booking.podSubmittedAt);
+    // The handover code was loaded for verification only; never send it back to the traveler.
+    booking.podConfirmationCode = undefined;
+    booking.unmarkModified('podConfirmationCode');
     await booking.save();
 
     await this.requestModel
@@ -520,7 +536,7 @@ export class BookingsService {
         userId: booking.requesterId,
         type: 'delivery_proof',
         title: 'Delivery proof submitted',
-        body: 'The traveler has submitted proof of delivery.',
+        body: 'The traveler has submitted proof of delivery. Confirm delivery to release payment, or raise a dispute if something is wrong.',
         metadata: { bookingId: bid },
       }),
     );
@@ -544,7 +560,17 @@ export class BookingsService {
     if (booking.status !== 'delivered') {
       throw new BadRequestException('Booking must be delivered before completion');
     }
+    return this.finalizeCompletion(booking, 'Delivery confirmed by sender');
+  }
 
+  /**
+   * Marks a delivered booking completed and releases escrow to the traveler.
+   * Used by the sender's confirmation and by the auto-release sweep.
+   */
+  private async finalizeCompletion(
+    booking: BookingDocument,
+    releaseReason: string,
+  ): Promise<BookingDocument> {
     booking.status = 'completed';
     booking.completedAt = new Date();
     await booking.save();
@@ -554,6 +580,14 @@ export class BookingsService {
       .exec();
 
     await this.maybeCompleteTrip(booking.tripId);
+
+    // Money moves after the status change; release() is idempotent and a failure here
+    // leaves the payout retryable by an admin rather than blocking completion.
+    try {
+      await this.escrow.release(booking._id, releaseReason);
+    } catch (err) {
+      this.logger.error(`Escrow release failed for ${booking.bookingRef}: ${String(err)}`);
+    }
 
     const bid = booking._id.toString();
     const parties = [toId(booking.requesterId), toId(booking.travelerId)];
@@ -583,6 +617,72 @@ export class BookingsService {
     return booking;
   }
 
+  /**
+   * Auto-release: delivered bookings whose sender neither confirmed nor disputed before
+   * `autoReleaseAt` are completed and paid out. Returns how many were completed.
+   */
+  async autoCompleteDue(now = new Date()): Promise<number> {
+    const due = await this.bookingModel
+      .find({ status: 'delivered', autoReleaseAt: { $lte: now } })
+      .limit(100)
+      .exec();
+    let done = 0;
+    for (const booking of due) {
+      // Re-check atomically so two sweeps (or a sender click) cannot both complete it.
+      const claimed = await this.bookingModel
+        .findOneAndUpdate(
+          { _id: booking._id, status: 'delivered', autoReleaseAt: { $lte: now } },
+          { $unset: { autoReleaseAt: 1 } },
+          { new: true },
+        )
+        .exec();
+      if (!claimed) continue;
+      try {
+        await this.finalizeCompletion(claimed, 'Auto-released: no dispute within the review window');
+        done++;
+      } catch (err) {
+        this.logger.error(`Auto-complete failed for ${claimed.bookingRef}: ${String(err)}`);
+      }
+    }
+    return done;
+  }
+
+  /** Stripe `charge.dispute.created`: the sender's bank opened a chargeback. Freeze escrow. */
+  async handleChargeback(paymentIntentId: string): Promise<void> {
+    const booking = await this.bookingModel.findOne({ paymentIntentId }).exec();
+    if (!booking) return;
+    this.escrow.freeze(booking);
+    if (['paid', 'in_transit', 'delivered'].includes(booking.status)) {
+      booking.status = 'disputed';
+      booking.disputeReason = 'Card chargeback opened by the sender\'s bank';
+      booking.disputeRaisedAt = new Date();
+    }
+    await booking.save();
+    this.emitBookingUpdate(booking);
+  }
+
+  /** Stripe `payment_intent.payment_failed`: tell the sender. */
+  async notifyPaymentFailed(bookingId: string, message?: string): Promise<void> {
+    if (!Types.ObjectId.isValid(bookingId)) return;
+    const booking = await this.bookingModel.findById(bookingId).exec();
+    if (!booking) return;
+    this.notify(
+      this.notificationsService.createNotification({
+        userId: booking.requesterId,
+        type: 'payment_failed',
+        title: 'Payment failed',
+        body: message ? `Your payment did not go through: ${message}` : 'Your payment did not go through. Please try again.',
+        metadata: { bookingId: booking._id.toString() },
+      }),
+    );
+  }
+
+  /** Escrow status and ledger for a booking party. */
+  async getEscrow(bookingId: string, userId: string) {
+    const booking = await this.findOneForParty(bookingId, userId);
+    return this.escrow.getView(booking);
+  }
+
   async raiseDispute(
     userId: string,
     bookingId: string,
@@ -602,6 +702,7 @@ export class BookingsService {
     }
 
     booking.status = 'disputed';
+    this.escrow.freeze(booking);
     booking.disputeReason = dto.reason;
     booking.disputeRaisedAt = new Date();
     booking.disputeRaisedBy = new Types.ObjectId(userId);

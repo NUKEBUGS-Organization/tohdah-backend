@@ -10,6 +10,7 @@ import { Trip } from '../trips/schemas/trip.schema';
 import { Request as RequestEntity } from '../requests/schemas/request.schema';
 import { BookingsService } from './bookings.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { EscrowService } from '../escrow/escrow.service';
 import { TohdahGateway } from '../gateway/tohdah.gateway';
 
 describe('BookingsService', () => {
@@ -81,6 +82,16 @@ describe('BookingsService', () => {
           useValue: notificationsService,
         },
         { provide: TohdahGateway, useValue: gateway },
+        {
+          provide: EscrowService,
+          useValue: {
+            recordCapture: jest.fn(),
+            autoReleaseDate: jest.fn(() => new Date()),
+            freeze: jest.fn(),
+            release: jest.fn().mockResolvedValue(null),
+            getView: jest.fn(),
+          },
+        },
       ],
     }).compile();
 

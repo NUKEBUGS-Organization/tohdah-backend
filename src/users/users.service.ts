@@ -36,6 +36,8 @@ const REFERRAL_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 /** GET /auth/me and PATCH /users/profile response shape (no secrets). */
 export type MeProfileResponse = {
   id: string;
+  /** Needed by the web app to gate the admin panel. */
+  role: string;
   fullName: string;
   email: string;
   phoneNumber: string;
@@ -106,6 +108,7 @@ export class UsersService {
   serializeMe(user: UserDocument): MeProfileResponse {
     return {
       id: user._id.toString(),
+      role: user.role ?? 'user',
       fullName: user.fullName,
       email: user.email,
       phoneNumber: user.phoneNumber,
