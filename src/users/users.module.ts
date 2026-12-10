@@ -1,3 +1,4 @@
+import { AdminBootstrapService } from './admin-bootstrap.service';
 import { PublicStatsController } from './public-stats.controller';
 import { Module, forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
@@ -25,7 +26,7 @@ import { AuthModule } from '../auth/auth.module';
     forwardRef(() => AuthModule),
   ],
   controllers: [UsersController, PublicStatsController],
-  providers: [UsersService],
+  providers: [UsersService, AdminBootstrapService],
   exports: [UsersService, MongooseModule],
 })
 export class UsersModule {}
